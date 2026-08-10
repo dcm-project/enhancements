@@ -102,3 +102,5 @@ words:
   - pgsql
   - servicetypes
   - cloudnative
+  - gitops
+  - NoamNakash
