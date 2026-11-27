@@ -245,19 +245,40 @@ references against the definition; CEL resolution reads the values.
 
 **Service Type Output Contract:**
 
-Output fields are drawn from the service type's spec field definitions in
-`api/catalog/v1alpha1/servicetypes/<type>/spec.yaml` (the `readOnly` fields
-added in control-plane PR #41). These are the primary source for the declared
-output field names: the same names that appear in the spec schema are what
-providers publish in their CloudEvent status payload's `output_spec` map, with
-no separately-invented field set for the declared contract. Fields marked
-`readOnly: true` must not be set at authoring time and appear in GET responses
-as runtime state, so a single spec definition serves both the REST API shape and
-the declared output contract. All declared fields are strictly typed.
-Provider-specific data that falls outside the declared schema goes in a single
-reserved `provider_hints` object within `output_spec`: it is opaque, populated
-at the provider's discretion, and the only part of `output_spec` not validated
-against the output definition.
+Output fields are authored as **`readOnly` fields in
+`api/catalog/v1alpha1/servicetypes/<type>/spec.yaml`** — the single canonical
+source (e.g. `connection_string`, `endpoints[]`, `api_endpoint`, `kubeconfig`).
+Providers populate the same field names in the CloudEvent `output_spec` map;
+there is no separately-invented field set.
+
+At service-type apply time, the control plane derives the typed `output_spec`
+definition (`ServiceTypeOutputSpec`, see Data Model) from the `readOnly` fields
+and stores it alongside the spec:
+
+```text
+spec.yaml (readOnly fields)  ──derive──►  ServiceType.Spec (input schema, readOnly kept)
+                              ──derive──►  ServiceType.OutputSpec (typed output definition)
+```
+
+- `ServiceType.Spec` remains the existing input schema (plus `readOnly`
+  response-only fields, as today).
+- `ServiceType.OutputSpec` is the **derived, indexed projection** used for
+  efficient CEL reference validation and captured-value validation. It is
+  returned as the public `output_spec` field on
+  `GET /api/v1alpha1/service-types/{name}` (see API Changes) and is what the
+  StatusConsumer validates against at capture time.
+- Future service-type authoring still edits only `spec.yaml`; changing a
+  `readOnly` field's type updates both the REST shape and the output contract
+  atomically.
+- The `readOnly` marker retains dual semantics intentionally for this scope:
+  (a) "not settable at authoring time" and (b) "potentially CEL-referenceable
+  output". If a non-referenceable `readOnly` field is ever needed, a follow-on
+  may add an explicit `x-output: true/false` tag; that is not part of the MVP.
+
+All declared fields are strictly typed. Provider-specific data that falls
+outside the declared schema goes in a single reserved `provider_hints` object
+within `output_spec`: it is opaque, populated at the provider's discretion, and
+the only part of `output_spec` not validated against the output definition.
 
 How a provider maps its internal data to the declared fields is an
 implementation detail of the provider. For example, the database SP populates
@@ -290,7 +311,6 @@ provider publishes structured outputs:
   "status": "RUNNING",
   "message": "Container is running",
   "output_spec": {
-    "namespace": "default",
     "endpoints": [
       { "address": "10.96.45.12", "port": 8080, "scope": "internal" }
     ],
@@ -314,18 +334,65 @@ persisted as a contract violation and propagated to a downstream consumer. Two
 things are exempt from the check: the `provider_hints` object (see the Service
 Type Output Contract above) and an explicit `null` value.
 
-A provider retracts a stale output by publishing an explicit `null` value for
-its key; the StatusConsumer deletes that key on merge (see the capture sequence
-diagram below). Keys absent from the payload are left untouched.
+Retraction and retention are defined as a **shallow key-level merge** performed
+by the StatusConsumer through the extended `UpdateStatus` repository operation:
+
+1. Let `stored` be the current `output_spec` column value (or `{}` if null).
+2. Let `incoming` be the `output_spec` map from the current CloudEvent (or `{}`
+   if absent — the status-only path is a no-op for outputs).
+3. Validate `incoming` recursively against `ServiceTypeOutputSpec` (with
+   `provider_hints` and `null` exempt). On validation failure, reject the output
+   portion, log at transport-level verbosity, keep the previous `stored` value,
+   and persist the status transition and `OnResourceRunning` notification as
+   normal. The rejected output is simply never stored; a dependent that
+   references it cannot bind it and is held at provision-time CEL resolution (see
+   MVP binding scope below), which is the single fail-closed gate for dependents.
+4. For each key in `incoming`:
+   - if the value is `null`, delete that key from `stored`;
+   - otherwise overwrite that key in `stored` with the incoming value. Nested
+     objects/arrays are replaced wholesale — there is no deep merge of
+     `endpoints[0]` members.
+5. Keys absent from `incoming` are preserved in `stored` (incremental providers
+   may publish different keys across lifecycle events).
+
+The read, merge, and status/output write are one atomic repository operation,
+so concurrent events cannot lose independently updated keys. On output
+validation failure, `UpdateStatus` receives no output map and persists status
+only; the stored outputs remain unchanged.
+
+A full reset (delete all outputs) is out of scope; delete the enclosing instance
+row instead.
 
 **CEL Output Reference Syntax:**
 
-`${<resourceName>.<outputPath>}`, where `outputPath` is an output field name
-with optional nested and indexed access (e.g. `endpoints[0].address`). A
-reference resolves to the referenced field's value — a string, a non-string
-scalar, or a nested object/array. This is the grammar authoring-time validation
-checks references against, and it aligns with the CEL syntax defined in the
-catalog-item-schema and declarative-api enhancements.
+```text
+${<resourceName>.<outputPath>}
+```
+
+where `outputPath` is a declared output field name with optional nested and
+indexed access (e.g. `endpoints[0].address`). The reference resolves to the
+declared field's runtime value at CEL binding time.
+
+**MVP binding scope:**
+
+- Authoring-time CEL *reference validation* (catalog item create/update) covers
+  outputs of **any shape** — the service type's `ServiceTypeOutputSpec` is
+  walked recursively, so `${container.endpoints[0].address}` validates against
+  the definition even before any instance exists.
+- Provision-time CEL *value binding* (Placement DAG progression) is
+  **string-only** in the MVP. The binder reads stored outputs (via
+  `GetOutputSpec`) and resolves the reference path (dotted and indexed segments
+  supported). If the projected value is a string, binding succeeds; otherwise the
+  reference is rejected (`CEL output <ref> must be a string`) and the consuming
+  resource's create is not dispatched. Whole-object/array binding is deferred.
+- Structured outputs are therefore **definable, capturable, validatable, and
+  authoring-checkable** in MVP, but only their string-typed leaves (or
+  string-typed top-level fields like `connection_string`) participate in
+  cross-resource injection. Binding of integers, numbers, booleans, or whole
+  objects/arrays is deferred to the declarative-api follow-on that extends the
+  binder for non-string values. This enhancement does not add or extend
+  provision-time binding; the rule documents the existing declarative-api
+  integration boundary.
 
 **Rehydration:** Follows the same provisioning path as initial creation. Old
 outputs are cleaned up automatically when old resource instance rows are
@@ -340,7 +407,7 @@ removed.
 | CEL reference errors in catalog items                                        | Validation at creation time catches errors before provisioning.                                                                                                                                                                                                                                |
 | End-to-end flow requires declarative-api orchestration                       | MVP delivers standalone value: output capture and CEL validation.                                                                                                                                                                                                                              |
 | Output field names drift from spec definitions                               | Output field names are drawn directly from the spec field definitions, one source of truth. No separately-invented field set to diverge.                                                                                                                                                       |
-| Output value type drift (a provider changes a field's type)                  | Captured values are validated recursively against the service type's output definition before storage (see CloudEvent Status Payload Extension), so a drifted type — top-level or nested inside an array/object — is rejected at capture rather than propagating to a downstream CEL consumer. |
+| Output value type drift (a provider changes a field's type)                  | Caught by recursive capture-time validation before storage — see the CloudEvent Status Payload Extension (enforcement boundary).                                                                                                                                                              |
 | Structured output field/type definitions diverge from UDLM once it finalizes | Structured definitions are transcribed to best current knowledge and flagged for reconciliation — the same posture already accepted for scalar fields. The blast radius is a catalog-side spec edit, not a wire/contract break (see Output Typing and UDLM Alignment).                         |
 
 ## Design Details
@@ -373,16 +440,19 @@ sequenceDiagram
     SC->>SC: Parse CloudEvent envelope
     SC->>SC: Extract instance_id,<br/>deserialize status payload
 
-    SC->>DB: UPDATE service_type_instances<br/>SET status='RUNNING'<br/>WHERE id={instance_id}
-    DB-->>SC: OK
-
-    alt output_spec map present in payload
-        SC->>SC: Validate output_spec recursively against<br/>ServiceTypeOutputSpec<br/>(nested + array item types checked,<br/>reject+log type mismatches,<br/>provider_hints and null exempt)
-        SC->>DB: UPDATE service_type_instances<br/>SET output_spec=output_spec || {output_spec map}<br/>(keys with null value deleted)<br/>WHERE id={instance_id}
-        DB-->>SC: OK
+    opt output_spec map present in payload
+        SC->>SC: Validate recursively against ServiceTypeOutputSpec<br/>(nested + array item types checked,<br/>provider_hints and null exempt)
+        alt Validation passes
+            SC->>SC: Accept incoming output map for merge
+        else Validation fails
+            SC->>SC: Reject output portion; log at transport-level verbosity<br/>Keep stored outputs (rejected output never stored)
+        end
     end
 
-    Note over SC: Continue with OnResourceRunning<br/>notification to Placement
+    SC->>DB: UpdateStatus: atomic read/merge/write<br/>Incoming keys overwrite stored; null deletes;<br/>absent keys preserved; nested values replaced wholesale<br/>UPDATE service_type_instances SET status='RUNNING',<br/>output_spec={merged map} WHERE id={instance_id}<br/>(outputs unchanged if absent or rejected)
+    DB-->>SC: OK
+
+    Note over SC: Continue with OnResourceRunning notification to Placement<br/>(status path is unaffected by output validation outcome)
 ```
 
 ### Sequence Diagram: CEL Reference Validation at Authoring Time
@@ -424,25 +494,13 @@ enhancement "Aligning DCM with UDLM".
 ### What the MVP Covers
 
 The MVP covers the full output pipeline up to — but not including —
-provision-time injection, and it does so for outputs of **any shape** (scalar or
-structured):
-
-- **Definition:** output fields and their types are declared on the service type
-  spec (`spec.yaml`), including nested object fields and array item types (e.g.
-  `endpoints[]{address, port, scope}`).
-- **Capture and storage:** the StatusConsumer stores captured values in the
-  `output_spec` JSONB column whatever their shape.
-- **Capture-time validation:** captured values are validated recursively against
-  the definition (nested object fields and array item types included) before
-  storage.
-- **Authoring-time CEL reference validation:** references are checked against
-  the definition, including nested and indexed paths
-  (`${container.endpoints[0].address}`).
-
-Structured is included because the cost is small: the definition is authored in
-the same `spec.yaml` already being extended, JSONB stores nested values
-natively, and validation is one recursive walk of the same schema (see the Data
-Model worked example). It does not depend on a separate typed-value transport.
+provision-time injection (the four delivered pieces are enumerated in the
+Proposal's "MVP delivers independently" list), and it does so for outputs of
+**any shape** (scalar or structured). Structured is included because the cost is
+small: the definition is authored in the same `spec.yaml` already being extended,
+JSONB stores nested values natively, and validation is one recursive walk of the
+same schema (see the Data Model worked example). It does not depend on a separate
+typed-value transport.
 
 **Deferred:** provision-time injection of a resolved value into a consuming
 resource. This depends on declarative-api's DAG orchestration (see Non-Goals),
@@ -450,7 +508,7 @@ regardless of output shape.
 
 ### Data Model
 
-**Service Type Output Definition (extension to service type spec):**
+**Service Type Output Definition (derived from service type spec):**
 
 ```yaml
 ServiceTypeOutputSpec:
@@ -458,33 +516,56 @@ ServiceTypeOutputSpec:
   description: >
     Declares the output fields a service type produces. Defined centrally on the
     service type, alongside the input schema. Keys are output field names drawn
-    from the service type's spec field definitions; values define the type and
-    description of each output (scalars, arrays, or nested objects). This is the
-    output *definition*, a structured, named-field schema. It is returned as the
-    `output_spec` field on the Service Type Response (see API Changes) and is
-    the schema that authoring-time CEL reference validation checks against. It
-    is distinct from the captured output *values* (the `output_spec` column on
-    `service_type_instances` and the `output_spec` map in the CloudEvent status
-    payload), which conform to this same schema.
+    from the service type's spec field definitions; values are recursive field
+    descriptors. This is the output *definition*. It is returned as the
+    `output_spec` field on the Service Type response (see API Changes) and is
+    the schema that authoring-time CEL validation and capture-time value
+    validation check against. It is distinct from the captured output *values*
+    (the `output_spec` column on `service_type_instances` and the `output_spec`
+    map in the CloudEvent status payload), which conform to this definition.
   additionalProperties:
-    type: object
+    $ref: "#/components/schemas/OutputFieldDescriptor"
+
+OutputFieldDescriptor:
+  type: object
+  required: [type]
+  properties:
+    type:
+      type: string
+      enum: [string, integer, number, boolean, array, object]
+      description: JSON type of the output value
+    description:
+      type: string
+      description: Human-readable description of the output field
+    items:
+      $ref: "#/components/schemas/OutputFieldDescriptor"
+      description: >
+        Element schema, required when type is array. For typed arrays like
+        endpoints[] this is an object descriptor with its own properties.
     properties:
-      type:
-        type: string
-        description:
-          JSON type of the output value (string, integer, array, object)
-      description:
-        type: string
-        description: Human-readable description of the output field
+      type: object
+      description: >
+        Field descriptors for nested object members, required when type is object.
+        Keys are member names; values are OutputFieldDescriptors (recursive).
+      additionalProperties:
+        $ref: "#/components/schemas/OutputFieldDescriptor"
 ```
+
+**Validation rules:**
+
+- If `type: array`, `items` is required and must be a valid
+  `OutputFieldDescriptor`. Absence is a definition error at service-type apply
+  time, not a runtime error.
+- If `type: object`, `properties` is required. Unlisted member keys are rejected
+  unless they are inside `provider_hints` (see Service Type Output Contract).
+- `provider_hints` and `null` retracts are exempt from captured-value validation;
+  the recursive walk stops at these exemptions. Retraction operates on the
+  incoming map's top-level keys, as defined in the shallow-merge algorithm.
 
 **Worked example, the `container` service type's output definition:**
 
 ```yaml
 output_spec:
-  namespace:
-    type: string
-    description: Kubernetes namespace the container runs in
   endpoints:
     type: array
     description: Network endpoints exposed by the container
@@ -501,10 +582,12 @@ output_spec:
 ```
 
 A catalog item references these outputs by path, for example
-`${container.namespace}` (scalar) or `${container.endpoints[0].address}`
-(indexed into the structured `endpoints[]` field). There is no `api_endpoint`
-field. The container schema exposes `endpoints[]{address, port, scope}`, per PR
-#41.
+`${container.endpoints[0].address}` (a string leaf indexed into the structured
+`endpoints[]` field) or `${container.endpoints[0].port}` (an integer leaf). A
+top-level scalar example from another service type is
+`${ordersDb.connection_string}` on the `database` type. The container schema
+exposes exactly `endpoints[]{address, port, scope}` (no `namespace` or
+`api_endpoint` field).
 
 **Stored Outputs (column on `service_type_instances`):**
 
@@ -518,35 +601,49 @@ output_spec:
   additionalProperties: true
 ```
 
-**Instance Repository Operations (additions to existing repository):**
+**Instance Repository Operations (extensions to existing repository):**
 
-| Operation          | Input                    | Output                               | Description                                                                           |
-| ------------------ | ------------------------ | ------------------------------------ | ------------------------------------------------------------------------------------- |
-| UpdateOutputSpec   | instance_id, outputs map | error                                | Merge outputs into the instance row's outputs column; a `null` value deletes that key |
-| GetOutputSpec      | instance_id              | outputs map, error                   | Retrieve outputs for a single resource                                                |
-| GetOutputSpecBatch | instance_id list         | map of instance_id to outputs, error | Retrieve outputs for multiple resources                                               |
+| Operation | Input | Output | Description |
+| --------- | ----- | ------ | ----------- |
+| `UpdateStatus` (extended) | `instanceID, status, message, outputSpec?` | `error` | Atomically persists status and, when `outputSpec` is non-nil, persists the merged output map per the shallow-merge algorithm. `nil` means no accepted output field in this event (column untouched). A per-key `null` retracts that key. |
+| GetOutputSpec | instance_id | outputs map, error | Retrieve outputs for a single resource |
+| GetOutputSpecBatch | instance_id list | map of instance_id to outputs, error | Retrieve outputs for multiple resources |
 
 ### API Changes
 
-**Output schema exposure (public):**
+**Output definition — public:**
 
-The service type's output _definition_ is already exposed publicly through the
-Service Type Response (`GET /api/v1alpha1/service-types/{name}`, below), so
-consumers can discover what outputs a service type produces without exposing any
-runtime values.
+The output *definition* (`ServiceTypeOutputSpec`, the typed schema of named
+output fields) is public via the existing Service Type response:
 
-```
-GET /api/v1alpha1/service-type-instances/{id}/output-spec
+```text
+GET /api/v1alpha1/service-types/{name}  →  { spec, output_spec, ... }
 ```
 
-**Output values (internal for MVP):**
+`output_spec` on this response is the recursive schema from Data Model.
+Consumers discover which CEL references are legal without ever seeing runtime
+values. This field is safe to expose — it contains field names, types, and
+descriptions only.
 
-Stored output _values_ are retrieved internally via the `GetOutputSpec`
-repository operation for CEL resolution during DAG provisioning. A public
-endpoint for reading instance output values is deferred: output values can be
-credential-shaped, so exposing them requires an authn/authz model that is out of
-scope for this MVP. A future phase may add such an endpoint once that
-access-control model is defined:
+**Output values — internal-only for MVP:**
+
+Stored output *values* (the per-instance `output_spec` column) are
+**internal-only** for this enhancement. They are read via the existing internal
+`GetOutputSpec(instanceID)` repository/helper call used by the declarative-api
+DAG's two-phase CEL binding. There is **no public REST endpoint for instance
+output values** in the MVP.
+
+```text
+# Deferred — requires authz model
+# GET /api/v1alpha1/service-type-instances/{id}/output-spec → 401/403 boundary TBD
+```
+
+Rationale: output values can be credential-shaped (e.g.
+`database.connection_string` may contain `username:password@host`), and no
+authn/authz model currently scopes who may read a given instance's outputs. A
+public values endpoint may be added in a follow-on enhancement once that
+access-control model exists; until then values travel only via internal CEL
+resolution during DAG provisioning.
 
 **Extended: CloudEvent Status Payload**
 
@@ -598,13 +695,15 @@ ServiceType:
       additionalProperties: true
     output_spec:
       type: object
+      readOnly: true
       description: >
-        The service type's output definition (see ServiceTypeOutputSpec).
-        Declares the output fields this service type produces for CEL
+        The service type's output definition (see ServiceTypeOutputSpec),
+        derived from the readOnly fields in spec.yaml at service-type apply
+        time. Declares the output fields this service type produces for CEL
         cross-provider references. Any provider implementing this service type
         is expected to populate these fields in its CloudEvent status payload.
       additionalProperties:
-        type: object
+        $ref: "#/components/schemas/OutputFieldDescriptor"
     path:
       type: string
       readOnly: true
@@ -625,20 +724,39 @@ service type (CloudEvent status payload, the service type's
 `ServiceTypeOutputSpec`, expected stored `output_spec` after merge). Unit tests
 assert payload + definition -> stored outputs, covering the recursive path
 (nested objects, array item types), the `provider_hints` and `null` exemptions,
-and rejection of drifted/undeclared fields.
+and rejection of drifted/undeclared fields. Merge tests cover absent-key
+retention, per-key `null` deletion, and wholesale replacement of nested
+objects/arrays. On output validation failure, assert the rejected output is not
+stored, previous outputs are preserved, and the status transition and
+`OnResourceRunning` notification proceed as normal (a dependent referencing the
+rejected output is instead held at provision-time binding; see binding-time tests
+below). Concurrent updates to different keys must not lose either update. Any
+audit logging of captured outputs asserts the merged output map, not a literal
+`key: null` entry.
 
-CEL reference validation unit tests assert that references resolving against a
-service type's output definition pass and that unknown-output and
-missing-dependency references are rejected with clear errors. (Cross-resource
-cycle detection is declarative-api's DAG concern, out of scope here.)
+Service-type apply tests assert that `OutputSpec` is derived from the
+`readOnly` fields in `spec.yaml`, including nested object properties and array
+items, and stays in sync with `Spec` when a definition changes. Invalid
+descriptors (including arrays without `items` and objects without `properties`)
+are rejected at apply time.
+
+Authoring-time CEL reference validation covers nested and indexed paths of any
+shape; binding-time tests cover string-leaf resolution only, for dotted and
+indexed segments. References resolving against a service type's output definition
+pass; unknown-output and missing-dependency references are rejected with clear
+errors. Non-string projected values are rejected and prevent dispatch of the
+consuming resource's create. Whole-object/array binding is deferred.
+(Cross-resource cycle detection is declarative-api's DAG concern, out of scope
+here.)
 
 Migration: a test asserts GORM AutoMigrate adds the `output_spec` column to
 `service_type_instances` on a fresh database, is idempotent on re-run, and
 leaves existing rows with an empty/null `output_spec`.
 
 Backward-compatibility: a status payload from an SP that omits `output_spec` is
-captured as a no-op — the row's existing outputs and status are preserved with
-no error — covering the old-provider case.
+a no-op for outputs — the row's existing outputs are preserved and the status
+transition is processed normally with no error — covering the old-provider
+case.
 
 Integration tests with real SPs (storage first for the scalar path, container
 for structured capture) added as needed.
@@ -646,8 +764,10 @@ for structured capture) added as needed.
 ### Upgrade / Downgrade Strategy
 
 **Upgrade:** The `output_spec` column is added to `service_type_instances` via
-GORM AutoMigrate alongside the existing domain table migrations. Providers add
-`output_spec` to CloudEvent status payloads incrementally.
+GORM AutoMigrate alongside the existing domain table migrations. Existing service
+types require no spec rewrite — their `readOnly` fields are derived into
+`OutputSpec` at the next service-type apply. Providers add `output_spec` to
+CloudEvent status payloads incrementally.
 
 **Downgrade:** Deploy the previous control-plane image. The `output_spec` column
 remains inert; the `output_spec` field in CloudEvent payloads and on service
@@ -770,7 +890,7 @@ scanning the spec for `readOnly: true` entries rather than reading a dedicated
 
 - Single source of truth: one definition in spec.yaml covers both the REST API
   shape and the output contract
-- PR #41's `readOnly` fields become the canonical output definition
+- The `readOnly` spec fields become the canonical output definition
 - No separately-invented output field names to maintain
 
 #### Cons
@@ -787,14 +907,12 @@ Partially adopted
 
 #### Rationale
 
-The field naming principle of this alternative was adopted: output field names
-are drawn from the spec field definitions (PR #41) rather than a
-separately-invented set. However, the `output_spec` field on the `ServiceType`
-model is retained for efficient CEL reference validation and API responses,
-populated from the spec definitions. The runtime scanning approach (deriving
-output names by parsing the spec schema at validation time) was not adopted. A
-dedicated `output_spec` field is simpler to query and does not require
-schema-walking logic.
+Both halves of this alternative are adopted in a staged form — field names
+are drawn from `readOnly` spec fields (one source file), while the
+`output_spec` model field is the **derived index** for validation and API
+responses (no schema-walk at call time). Pure runtime scanning of `Spec` at
+validation time is not adopted; derivation at apply time is. The model field
+is retained as a derived projection, not as a second authored source of truth.
 
 ### Alternative 5: Separate `output_spec` Table
 
