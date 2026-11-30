@@ -3,9 +3,11 @@ title: external-postgresql
 authors:
   - "@tkiss28"
 reviewers:
-  - TBD
+  - "@pkliczewski"
+  - "@gciavarrini"
 approvers:
-  - TBD
+  - "@pkliczewski"
+  - "@gciavarrini"
 creation-date: 2026-11-10
 ---
 
@@ -56,10 +58,11 @@ default.
 
 An operator chooses exactly one PostgreSQL source for a fresh installation. Both
 Helm and Compose use bundled PostgreSQL by default; disabling it requires the
-address of an external server. `EXTERNAL_DB=true` selects the external
-configuration. In external mode DCM does not deploy the bundled PostgreSQL
-service, instead it connects to the configured host, port, and database. NATS
-and optional authentication are unaffected.
+address of an external server. Compose selects the external configuration with
+`EXTERNAL_DB=true`; Helm selects it with `postgres.enabled: false`. In external
+mode DCM does not deploy the bundled PostgreSQL service, instead it connects to
+the configured host, port, and database. NATS and optional authentication are
+unaffected.
 
 Compose loads a shared base file plus exactly one database file: bundled by
 default, or external when `EXTERNAL_DB=true`.
@@ -116,7 +119,9 @@ The bundled PostgreSQL instance starts and the control plane connects to it.
   is rendered as a string-valued environment variable. The schema rejects an
   empty host or database and a port outside 1–65535; rendering also fails
   clearly on a missing external host, including when schema validation is
-  skipped.
+  skipped. Configuring `postgres.external` while `postgres.enabled` is `true`
+  fails rendering the same way, so exactly one PostgreSQL source can be
+  selected.
 
 - **Compose:** `compose.yaml` defines shared services and NATS readiness, but no
   PostgreSQL service or dependency. `compose.db-bundled.yaml` adds bundled
@@ -133,16 +138,16 @@ The bundled PostgreSQL instance starts and the control plane connects to it.
   to initialize the bundled server; external mode does not use them. Compose
   takes the same application credentials from its private `.env` file.
 
-- **Readiness:** external mode must not wait for the bundled PostgreSQL service,
-  omit the bundled PostgreSQL wait init container in external mode.
+- **Readiness:** the control plane must not wait for a database service it did
+  not deploy; in external mode the chart therefore omits the bundled PostgreSQL
+  wait init container.
 
 ### Risks and Mitigations
 
-| Risk                                                                                            | Mitigation                                                                                                                                                                                           |
-| ----------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Selecting external mode against a missing or inaccessible database prevents DCM startup.        | Fail with a clear message. Document DB pre-creation and privileges.                                                                                                                                  |
-| A Compose override removes NATS or auth readiness, or leaves a dependency on absent PostgreSQL. | Move bundled PostgreSQL and its dependency to a separate file, `compose.db-bundled.yaml` . Make loads exactly one database file, so external mode needs no dependency-removal override.              |
-| Switching an existing install starts with empty state                                           | External PostgreSQL is for fresh installations only, switching the database source is not supported. Helm and Compose do not reject such a switch. Adding installation-state checks is out of scope. |
+| Risk                                                                                     | Mitigation                                                                                                                                                                                           |
+| ---------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Selecting external mode against a missing or inaccessible database prevents DCM startup. | Fail with a clear message. Document DB pre-creation and privileges.                                                                                                                                  |
+| Switching an existing install starts with empty state                                    | External PostgreSQL is for fresh installations only, switching the database source is not supported. Helm and Compose do not reject such a switch. Adding installation-state checks is out of scope. |
 
 ## Design Details
 
@@ -163,8 +168,8 @@ behavior changes.
   host/port/database, keep NATS/auth, and reference the database Secret exactly
   as intended.
 - Exercise positive and negative Helm validation, including missing host,
-  invalid port, and empty database; run the chart's schema, lint, and render
-  checks.
+  invalid port, and empty database, and a `postgres.external` block alongside
+  `postgres.enabled: true`; run the chart's schema, lint, and render checks.
 - Inspect and start the merged Docker Compose and podman-compose configurations
   in bundled/external modes, both with and without auth. Confirm each supported
   invocation loads exactly one database file, NATS and Keycloak dependencies
