@@ -126,10 +126,19 @@ The bundled PostgreSQL instance starts and the control plane connects to it.
 - **Compose:** `compose.yaml` defines shared services and NATS readiness, but no
   PostgreSQL service or dependency. `compose.db-bundled.yaml` adds bundled
   PostgreSQL and its readiness dependency; `compose.db-external.yaml` sets the
-  external host, port, and database name and requires a nonempty host. Make
-  selects exactly one database file, with bundled PostgreSQL as the default.
-  Authentication remains an independent optional file. Direct Compose callers
-  and utilities must include the appropriate database file explicitly.
+  external host, port, and database name and requires a nonempty host. The
+  Makefile assembles the Compose file list from its parameters, the same way as
+  for authentication:
+
+  ```
+  make compose-up                            # -f compose.yaml -f compose.db-bundled.yaml
+  make compose-up EXTERNAL_DB=true           # -f compose.yaml -f compose.db-external.yaml
+  make compose-up EXTERNAL_DB=true AUTH=true # ... -f compose.auth.yaml
+  ```
+
+  The actual values come from the private `deploy/.env` file. Authentication
+  remains an independent optional file. Direct Compose callers and utilities
+  must include the appropriate database file explicitly.
 
 - **Credentials:** the existing `postgres.dbSecretRef` identifies a pre-created
   Secret in the Helm release namespace in either mode. External mode uses
